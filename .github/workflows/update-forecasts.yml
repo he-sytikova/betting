@@ -3,7 +3,10 @@ name: Update and publish football forecasts
 on:
   workflow_dispatch:
   schedule:
-    - cron: '7 */3 * * *'
+    # Three independent tickets per 3-hour window: GitHub silently drops a share
+    # of scheduled runs, so a missed ticket is compensated by the next one
+    # 20 minutes later. Duplicate runs exit early via the freshness precheck.
+    - cron: '7,27,47 */3 * * *'
   push:
     branches: [main]
     paths:
@@ -32,12 +35,34 @@ jobs:
         with:
           ref: main
 
+      - name: Skip duplicate scheduled builds (freshness precheck)
+        id: precheck
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          TS=$(curl --fail --silent -H "Authorization: Bearer $GH_TOKEN"             "https://api.github.com/repos/${{ github.repository }}/commits?path=data.json&per_page=1"             | python3 -c "import json,sys,datetime; print(int(datetime.datetime.fromisoformat(json.load(sys.stdin)[0]['commit']['committer']['date'].replace('Z','+00:00')).timestamp()))" || echo 0)
+          NOW=$(date +%s)
+          AGE=$(( NOW - TS ))
+          echo "data.json age: ${AGE}s (commit ts: ${TS})"
+          if [ "$TS" -gt 0 ] && [ "$AGE" -lt 9000 ]; then
+            echo "::notice::Snapshot is fresh (age ${AGE}s); skipping duplicate scheduled build"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Set up Node.js
+        if: steps.precheck.outputs.skip != 'true'
         uses: actions/setup-node@v4
         with:
           node-version: '22'
 
       - name: Check JavaScript syntax
+        if: steps.precheck.outputs.skip != 'true'
         run: |
           node --check app.js
           node --check markets.js
@@ -46,6 +71,7 @@ jobs:
 
       # Rebuild the published snapshot whenever the workflow is updated.
       - name: Check API secrets
+        if: steps.precheck.outputs.skip != 'true'
         env:
           BSD_TOKEN: ${{ secrets.BSD_TOKEN }}
           SSTATS_TOKEN: ${{ secrets.SSTATS_TOKEN }}
@@ -58,6 +84,7 @@ jobs:
           fi
 
       - name: Build today's forecasts
+        if: steps.precheck.outputs.skip != 'true'
         env:
           BSD_TOKEN: ${{ secrets.BSD_TOKEN }}
           SSTATS_TOKEN: ${{ secrets.SSTATS_TOKEN }}
@@ -66,6 +93,7 @@ jobs:
         run: node scripts/build-data.js
 
       - name: Commit data snapshot for GitHub Pages
+        if: steps.precheck.outputs.skip != 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -84,6 +112,7 @@ jobs:
       # of relying on its own schedule. The dev side waits inside the run for
       # the 07:01:30 Moscow game-day boundary before flipping the snapshot.
       - name: Wake the dev repository (betting-dev refresh)
+        if: steps.precheck.outputs.skip != 'true'
         env:
           DEV_DISPATCH_TOKEN: ${{ secrets.DEV_DISPATCH_TOKEN }}
         run: |
